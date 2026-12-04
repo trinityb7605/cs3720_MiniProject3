@@ -1,98 +1,47 @@
-# Server
-from fastapi import FastAPI, HTTPException, status, File, UploadFile
+import torch
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-# Python
-from pydantic import BaseModel
 from PIL import Image, ImageOps, UnidentifiedImageError
-import pytesseract
-# On Windows, uncomment this if Tesseract is installed but isn't on PATH.
-# Adjust the path if you installed it somewhere else.
-# pytesseract.pytesseract.tesseract_cmd = (
-#     r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-# )
+from transformers import BlipForConditionalGeneration, BlipProcessor
 
-# Time
-from time import perf_counter
-
-# Mongo
-# from bson import ObjectId
-# from pymongo import MongoClient
-# from pymongo.errors import PyMongoError, DuplicateKeyError
-
-# Security
-# import os
-# from dotenv import load_dotenv
-
-# --- Load variables from .env ---
-# load_dotenv()
-
-# --- Read variables from .env ---
-# MONGODB_URI = os.getenv("MONGODB_URI")
-# MONGODB_DB = os.getenv("MONGODB_DB", "cs3720db")
-# PORT = int(os.getenv("PORT", "8000"))
-
-# if not MONGODB_URI:
-#     raise ValueError("MONGODB_URI is missing. Check your .env file.")
-
-# Connect to MongoDB
-# client = MongoClient(MONGODB_URI)
-# db = client[MONGODB_DB]
-
-# collectionOCR = db["ocr"]
-
-# --- FastAPI app setup ---
 app = FastAPI()
-
-# Optional: enable CORS if you’ll connect from React/React Native
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # or specify your frontend domain
-    allow_credentials=True,
+    allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# --- Root endpoint ---
+# Load BLIP once when the server starts.
+MODEL_ID = "Salesforce/blip-image-captioning-base"
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+print("Loading BLIP model...", flush=True)
+processor = BlipProcessor.from_pretrained(MODEL_ID)
+model = BlipForConditionalGeneration.from_pretrained(MODEL_ID).to(device)
+model.eval()
+print(f"BLIP model ready on {device}.", flush=True)
+
+
 @app.get("/")
 def read_health():
-    return {"message": "FastAPI OCR backend is running!"}
+    return {"message": "FastAPI BLIP captioning backend is running!"}
 
 
-@app.post("/ocr")
-def read_photo(file: UploadFile = File(...)):
+@app.post("/caption")
+def caption_photo(file: UploadFile = File(...)):
     try:
         with Image.open(file.file, formats=["JPEG", "PNG"]) as image:
-            print(f"OCR input: {image.width}x{image.height}", flush=True)
-            # Some phone photos store their orientation in EXIF metadata.
-            photo = ImageOps.exif_transpose(image)
-            photo.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
-            
-            # Before improvements
-            # photo = photo.convert("RGB")
+            # Correct the orientation recorded by the phone camera.
+            photo = ImageOps.exif_transpose(image).convert("RGB")
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as error:
+        raise HTTPException(
+            status_code=400, detail="Upload a valid JPEG or PNG image."
+        ) from error
 
-            # After improvements
-            photo = ImageOps.autocontrast(photo.convert("L"))
-            
-            print(f"Tesseract input: {photo.width}x{photo.height}", flush=True)
-            
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
-        raise HTTPException(status_code=400, detail="Upload a valid JPEG or PNG image.")
+    inputs = processor(photo, return_tensors="pt").to(device)
+    with torch.no_grad():
+        output_ids = model.generate(**inputs, max_new_tokens=40)
 
-    started = perf_counter()
-    try:
-        # Before improvements: With the next text, the Walmart ticket missed price
-        # text = pytesseract.image_to_string(photo, lang="eng", timeout=15)
-
-        # After improvements: With the next text, the ticket is read complete
-        text = pytesseract.image_to_string(photo, lang="eng", config="--psm 6", timeout=15)
-
-    except pytesseract.TesseractNotFoundError:
-        raise HTTPException(status_code=500, detail="Tesseract is not configured on the server.")
-    except pytesseract.TesseractError:
-        raise HTTPException(status_code=500, detail="Tesseract could not process the image.")
-    except RuntimeError:
-        raise HTTPException(status_code=504, detail="OCR timed out.")
-    finally:
-        print(f"Tesseract elapsed: {perf_counter() - started:.2f}s", flush=True)
-
-    return {"text": text.strip()}
+    caption = processor.decode(output_ids[0], skip_special_tokens=True)
+    return {"caption": caption.strip()}
